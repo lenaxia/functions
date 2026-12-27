@@ -138,6 +138,7 @@ class KomgaAPIClient:
 
 class AtsumaruScraper:
     ATSUMARU_BASE = "https://atsu.moe"
+    ATSUMARU_CDN = "https://cdn.atsu.moe"
 
     def __init__(
         self,
@@ -153,6 +154,16 @@ class AtsumaruScraper:
             {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 "Accept": "application/json",
+            }
+        )
+        # Separate session for image downloads: browser-like Accept + Referer,
+        # because the CDN rejects the API's application/json profile.
+        self.image_session = requests.Session()
+        self.image_session.headers.update(
+            {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Accept": "image/avif,image/webp,image/*,*/*;q=0.8",
+                "Referer": f"{self.ATSUMARU_BASE}/",
             }
         )
         self._chapter_map: Optional[Dict[float, Dict[str, Any]]] = None
@@ -232,6 +243,11 @@ class AtsumaruScraper:
             cbz_filename = output_path / f"Chapter {_chapter_str(chapter)}.cbz"
             tmp_filename = cbz_filename.with_suffix(".cbz.tmp")
 
+            # Images live on the CDN, not the app host. The API returns
+            # relative /static/... paths; atsu.moe serves 410 for them now.
+            image_session = self.image_session
+
+            written = 0
             with zipfile.ZipFile(tmp_filename, "w", zipfile.ZIP_DEFLATED) as zipf:
                 for i, page in enumerate(pages):
                     image_path = page.get("image", "")
@@ -242,23 +258,37 @@ class AtsumaruScraper:
                     image_url = (
                         image_path
                         if image_path.startswith("http")
-                        else f"{self.ATSUMARU_BASE}{image_path}"
+                        else f"{self.ATSUMARU_CDN}{image_path}"
                     )
 
                     logger.info(f"Downloading page {i + 1}/{len(pages)}")
                     try:
-                        img_response = requests.get(image_url, timeout=30)
+                        img_response = image_session.get(image_url, timeout=30)
                         img_response.raise_for_status()
 
                         ext = ".webp"
-                        if ".png" in image_path:
+                        lowered = image_path.lower()
+                        if ".avif" in lowered:
+                            ext = ".avif"
+                        elif ".png" in lowered:
                             ext = ".png"
-                        elif ".jpg" in image_path or ".jpeg" in image_path:
+                        elif ".jpg" in lowered or ".jpeg" in lowered:
                             ext = ".jpg"
 
                         zipf.writestr(f"page_{i + 1:03d}{ext}", img_response.content)
+                        written += 1
                     except Exception as e:
                         logger.error(f"Error downloading page {i + 1}: {e}")
+
+            if written == 0:
+                # Never ship an empty archive: treat as a failed download so
+                # the chapter is retried instead of imported as a 22-byte book.
+                logger.error(
+                    f"Chapter {chapter}: 0 of {len(pages)} pages downloaded; "
+                    "discarding empty CBZ"
+                )
+                tmp_filename.unlink()
+                return False
 
             tmp_filename.rename(cbz_filename)
             logger.info(
